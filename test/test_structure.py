@@ -129,11 +129,11 @@ def _get_function_arg_names(module: ModuleType, fn_name: str) -> List[str]:
         if fn.__module__ == module.__name__:
             if fn.__qualname__ == fn_name:
                 args_spec = inspect.getfullargspec(fn)
-                arg_names = args_spec.args
+                arg_names = list(args_spec.args)
                 if args_spec.varargs is not None:
-                    arg_names.extend(args_spec.varargs)
+                    arg_names.append(args_spec.varargs)
                 if args_spec.varkw is not None:
-                    arg_names.extend(args_spec.varkw)
+                    arg_names.append(args_spec.varkw)
                 arg_names.extend(args_spec.kwonlyargs)
                 break
     return arg_names
@@ -181,11 +181,11 @@ def _get_class_function_arg_names(
                 for fn_name_, fn in functions:
                     if fn.__qualname__ == fn_name:
                         args_spec = inspect.getfullargspec(fn)
-                        arg_names = args_spec.args
+                        arg_names = list(args_spec.args)
                         if args_spec.varargs is not None:
-                            arg_names.extend(args_spec.varargs)
+                            arg_names.append(args_spec.varargs)
                         if args_spec.varkw is not None:
-                            arg_names.extend(args_spec.varkw)
+                            arg_names.append(args_spec.varkw)
                         arg_names.extend(args_spec.kwonlyargs)
                         break
                 break

@@ -1,102 +1,148 @@
-from functools import lru_cache, reduce
 from os import PathLike
+from typing import Union
 
-import pyspark
-from pyspark import SparkContext
-from pyspark.sql import SparkSession, DataFrame
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.window import Window
+from pyspark.sql import types as T
+from pyspark.sql.window import Window, WindowSpec
 
 
 SECONDS_PER_HOUR = 3600
 
+# A ride is the chronological sequence of records of one (customer, vehicle, driver).
+RIDE_COLUMNS = ("customer_id", "vehicle_id", "driver_id")
+TIME_COLUMN = "timespan"
 
-@lru_cache(maxsize=1)
-def get_spark():
-    sc = SparkContext(master="local[1]", appName="Speeding detector")
-    spark = SparkSession(sc)
-    return spark
+TRACKING_SCHEMA = T.StructType(
+    [
+        T.StructField("customer_id", T.LongType()),
+        T.StructField("vehicle_id", T.LongType()),
+        T.StructField("driver_id", T.LongType()),
+        T.StructField("location_x", T.DoubleType()),
+        T.StructField("location_y", T.DoubleType()),
+        T.StructField("timespan", T.LongType()),
+        T.StructField("speed_limit", T.LongType()),
+        T.StructField("will_be_speeding", T.BooleanType()),
+    ]
+)
+
+# Helper columns built by detect_speeding_events and dropped from its output.
+_HELPER_COLUMNS = (
+    "prev_x",
+    "prev_y",
+    "prev_timespan",
+    "distance_km",
+    "time_hours",
+    "speed",
+)
 
 
-def load_tracking(tracking_path: PathLike) -> DataFrame:
-    return get_spark().read.json(str(tracking_path))
+def get_spark() -> SparkSession:
+    """Returns the active SparkSession, creating a local one when there is none."""
+    return (
+        SparkSession.builder.master("local[*]")
+        .appName("Speeding detector")
+        .getOrCreate()
+    )
 
 
-# TODO: Task #1
-def get_same_ride() -> pyspark.sql.window.WindowSpec:
-    """Returns a window frame and ordered by timespan.
-    NOTE: the same_ride has always the same columns and ordering"""
-    return Window.partitionBy('customer_id', 'vehicle_id', 'driver_id').orderBy('timespan')
+def load_tracking(tracking_path: Union[str, PathLike]) -> DataFrame:
+    """Loads tracking logs (JSON Lines) with an explicit schema."""
+    return get_spark().read.schema(TRACKING_SCHEMA).json(str(tracking_path))
 
 
-def add_previous_location_and_time(logs: DataFrame, window) -> DataFrame:
-    """Adds columns with the previous location and time information."""
-    return logs\
-        .withColumn('prev_x', F.lag('location_x').over(window)) \
-        .withColumn('prev_y', F.lag('location_y').over(window)) \
-        .withColumn('prev_timespan', F.lag('timespan').over(window))
+def get_same_ride() -> WindowSpec:
+    """Window over one ride, ordered chronologically."""
+    return Window.partitionBy(*RIDE_COLUMNS).orderBy(TIME_COLUMN)
+
+
+def add_previous_location_and_time(logs: DataFrame, window: WindowSpec) -> DataFrame:
+    """Adds the location and time of the previous record of the same ride."""
+    return (
+        logs.withColumn("prev_x", F.lag("location_x").over(window))
+        .withColumn("prev_y", F.lag("location_y").over(window))
+        .withColumn("prev_timespan", F.lag(TIME_COLUMN).over(window))
+    )
 
 
 def calculate_distance(logs: DataFrame) -> DataFrame:
-    """Calculates the Euclidean distance between the current and previous location."""
-    return logs.withColumn("distance_km",
-                           F.sqrt(F.pow(logs["location_x"] - logs["prev_x"], 2) +
-                                  F.pow(logs["location_y"] - logs["prev_y"], 2)))
+    """Euclidean distance (km) between the current and the previous location."""
+    return logs.withColumn(
+        "distance_km",
+        F.sqrt(
+            F.pow(F.col("location_x") - F.col("prev_x"), 2)
+            + F.pow(F.col("location_y") - F.col("prev_y"), 2)
+        ),
+    )
 
 
 def calculate_time_delta(logs: DataFrame) -> DataFrame:
-    """Calculates the time delta between the current and previous location in hours."""
-    return logs.withColumn("time_hours",
-                           (logs["timespan"] - logs["prev_timespan"]) / SECONDS_PER_HOUR)
+    """Time (hours) between the current and the previous record."""
+    return logs.withColumn(
+        "time_hours",
+        (F.col(TIME_COLUMN) - F.col("prev_timespan")) / F.lit(SECONDS_PER_HOUR),
+    )
 
 
 def calculate_speed(logs: DataFrame) -> DataFrame:
-    """Calculate the speed = distance_km / time_hours"""
-    return logs.withColumn("speed", logs["distance_km"] / logs["time_hours"])
+    """Average speed (km/h) between the previous and the current record.
+
+    A zero or negative time delta gives no speed (null) instead of a
+    division by zero.
+    """
+    return logs.withColumn(
+        "speed",
+        F.when(
+            F.col("time_hours") > 0, F.col("distance_km") / F.col("time_hours")
+        ),
+    )
 
 
 def detect_speeding_events(logs: DataFrame) -> DataFrame:
-    """Skeleton of template method"""
-    window = get_same_ride()
+    """Adds `is_speeding`: whether the vehicle drove faster than the current
+    record's speed limit between the previous record and this one.
 
-    logs = add_previous_location_and_time(logs, window)
-    logs = calculate_distance(logs)
-    logs = calculate_time_delta(logs)
-    logs = calculate_speed(logs)
-    return logs.withColumn("is_speeding", (logs["speed"] > logs["speed_limit"]))
-
-
-# TODO: Task #2
-def predict_speeding_event(
-        logs_with_speeding: DataFrame, prediction_horizon: int
-) -> DataFrame:
-    """Code readability is improved by using variables for the column names, 
-    making it easier to maintain the code if the column names change in the future.
-    I just used SQL to demonstre this knowalage, in this case is better use Dataframe API to reuse somethings"""
-    same_ride_cols = 'customer_id, driver_id, vehicle_id'
-    is_speeding_col = 'is_speeding'
-    time_col = 'timespan'
-
-    logs_with_speeding.createOrReplaceTempView("logs_with_speeding")
-    query = f"""
-        SELECT *,
-               MAX({is_speeding_col}) OVER (PARTITION BY {same_ride_cols}
-                                            ORDER BY {time_col}
-                                            ROWS BETWEEN 1 FOLLOWING AND {prediction_horizon} FOLLOWING) as actually_speeding
-        FROM logs_with_speeding
+    The first record of a ride has no previous record, so it gets null.
     """
-    return get_spark().sql(query)
+    window = get_same_ride()
+    with_speed = calculate_speed(
+        calculate_time_delta(
+            calculate_distance(add_previous_location_and_time(logs, window))
+        )
+    )
+    return with_speed.withColumn(
+        "is_speeding", F.col("speed") > F.col("speed_limit")
+    ).drop(*_HELPER_COLUMNS)
 
 
-if __name__ == '__main__':
-    df = get_spark().read.json("test/resources/sample.jsonl")
-    df.printSchema()
-    df.show()
+def predict_speeding_event(
+    logs_with_speeding: DataFrame, prediction_horizon: int
+) -> DataFrame:
+    """Adds `actually_speeding`: whether a speeding event happens in the next
+    `prediction_horizon` records of the same ride (the current one excluded).
 
-    # 1
-    df = detect_speeding_events(df)
-    df.show(n=50)
+    The last record of a ride has no future records, so it gets null.
+    """
+    if (
+        isinstance(prediction_horizon, bool)
+        or not isinstance(prediction_horizon, int)
+        or prediction_horizon < 1
+    ):
+        raise ValueError(
+            f"prediction_horizon must be a positive integer, got {prediction_horizon!r}"
+        )
+    next_records = get_same_ride().rowsBetween(1, prediction_horizon)
+    return logs_with_speeding.withColumn(
+        "actually_speeding", F.max("is_speeding").over(next_records)
+    )
 
-    # 2
-    df = predict_speeding_event(logs_with_speeding=df, prediction_horizon=10)
-    df.show(n=50)
+
+if __name__ == "__main__":
+    logs = load_tracking("test/resources/sample.jsonl")
+    logs.printSchema()
+
+    speeding = detect_speeding_events(logs)
+    speeding.show(n=50)
+
+    predictions = predict_speeding_event(speeding, prediction_horizon=10)
+    predictions.show(n=50)

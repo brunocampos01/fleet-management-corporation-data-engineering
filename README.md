@@ -14,12 +14,12 @@ Your task will be to prepare raw data for further verification of
 model/classifier performance.
 ## Data
 
-You will be working with a tabular data of the following structure:
+You will be working with tabular data of the following structure:
 
 * `customer_id` - identifier of a customer,
 * `vehicle_id` - identifier of a vehicle,
 * `driver_id` - identifier of a driver,
-* `location_x`, `location_y` - columns with x and y positions respectivelly on a 2D grid (in kilometers)
+* `location_x`, `location_y` - columns with x and y positions respectively on a 2D grid (in kilometers)
 * `timespan` - datetime in epoch seconds,
 * `speed_limit` - speed limit the vehicle should obey in a given moment (in km/h),
 * `will_be_speeding` - an output from the classifier, whether a speeding event
@@ -54,3 +54,43 @@ is a `DataFrame` containing speeding events detected in the previous task.
 The function should calculate the ride status over a prediction horizon, so the
 value in new column represents whether a speeding event is going
 to happen in the next `prediction_horizon` steps of the same ride.
+
+# Setup
+
+Requirements: Python 3.8+ and Java 8, 11 or 17 (needed by Spark 3.5).
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[test]"
+```
+
+# Usage
+
+Run the tests:
+
+```bash
+python -m pytest
+```
+
+Run both tasks on the sample data:
+
+```bash
+python -m app.detector
+```
+
+From Python:
+
+```python
+from app.detector import load_tracking, detect_speeding_events, predict_speeding_event
+
+logs = load_tracking("test/resources/sample.jsonl")
+speeding = detect_speeding_events(logs)                          # adds is_speeding
+predictions = predict_speeding_event(speeding, prediction_horizon=10)  # adds actually_speeding
+```
+
+## Null values
+
+* `is_speeding` is null for the first record of a ride (no previous record) and
+  when two records of a ride have the same `timespan` (speed is undefined).
+* `actually_speeding` is null for the last record of a ride (no future records).
